@@ -1,22 +1,22 @@
 # Replaying missed fintech events without losing the audit trail
 
-After a prod incident where a payment webhook fell behind the old in-house replay script, I wrote a small TypeScript service to close the gap. It pulls delivery history from Infrai, decides risk locally, then redrives our dead letters at a throttled rate. One key covers every capability here: the same `INFRAI_API_KEY` and `https://api.infrai.cc/v1` base URL handle both calls, so the change is easy to review.
+I built this small TypeScript service after an outage left a payment webhook behind the incumbent in-house replay script. It asks Infrai for the delivery history, makes the risk decision locally, and then re-drives our own dead letters at a controlled point. One key covers every capability in this example: the same `INFRAI_API_KEY` and `https://api.infrai.cc/v1` base URL serve both calls, which keeps the migration legible in a code review.
 
 ## The workflow I ship
 
-`decideReplay` is the line where a payment event becomes an audited action. We validate `event_id`, `payment_id`, `amount_usd`, `risk_score`, and `occurred_at` with Zod before any decision runs. If risk score hits `0.8` or amount is `10000` USD or higher, flag as `manual_review`. Otherwise mark `replay`. Event ID and a short reason go into the audit log.
+`decideReplay` is the boundary where an incoming payment event becomes an auditable action. Zod validates `event_id`, `payment_id`, `amount_usd`, `risk_score`, and `occurred_at` before any decision is made. A payment with a risk score of `0.8` or more, or an amount of `10000` USD or more, is marked `manual_review`; the rest is marked `replay`. The output keeps the event ID and a plain reason for an audit record.
 
-The executable flow takes a webhook ID and DLQ name. It hits `GET /v1/account/webhooks/deliveries/{id}`, checks each delivery, then calls `POST /v1/queue/dlq/redrive/{queue}`. Same env key and base URL for both. Client decodes `{ok, data, error, metadata}` before reading HTTP status. On `429` we back off exponentially and honor `Retry-After`. Retries include a client idempotency key so we don't double-deliver.
+The runnable path takes a webhook ID and a dead-letter queue name. It calls `GET /v1/account/webhooks/deliveries/{id}`, evaluates each returned delivery, and calls `POST /v1/queue/dlq/redrive/{queue}`. The same environment key and base URL are used for both. The client decodes `{ok, data, error, metadata}` before looking at the HTTP result, and a `429` gets exponential backoff with `Retry-After` respected. Write retries carry a client idempotency key.
 
 ## A short cutover I can finish in an afternoon
 
-Cutover took me an afternoon. First hour: map old script's lookup to the delivery-history call, add the decision test, dry run on staging. Before flipping traffic, verify `INFRAI_API_KEY` exists, webhook ID matches the registered one, and DLQ name is the target. Keep legacy script read-only for one replay window, diff event IDs, review decisions, then cut over.
+I spent the first hour mapping the old script's delivery lookup to the delivery-history call, then added the decision test and a dry run against a staging queue. Before switching traffic I check that `INFRAI_API_KEY` is present, that the webhook ID is the registered ID, and that the DLQ name is the queue we intend to redrive. I keep the old script read-only for one replay window, compare event IDs and review decisions, then switch the job over.
 
-Rollback is boring on purpose. Stop this service, leave audited manual-review events alone, run incumbent only on IDs missing from comparison. Queue redrive is its own step, pausable without affecting payment choices.
+Rollback is deliberately boring: stop this process, leave already-audited manual-review events untouched, and run the incumbent script against only the event IDs not present in the comparison. The queue redrive remains a separate step, so it can be paused without changing the payment decision.
 
 ## Run it locally
 
-Install deps, export key, run the business test:
+Install dependencies, export the key, and run the deterministic business test:
 
 ```sh
 npm install
@@ -24,23 +24,23 @@ export INFRAI_API_KEY="your-key-from-the-environment"
 npm test
 ```
 
-Test uses a `12500` USD payment, risk score `0.21`, expect `manual_review`. For a live-shaped call, pass the registered webhook ID and DLQ:
+The test input is a `12500` USD payment with risk score `0.21`; the expected result is `manual_review`. To run the live-shaped command, pass the registered webhook ID and its DLQ name:
 
 ```sh
 npm start -- webhook-id payments-dlq
 ```
 
-Key appears once in the account control plane. Save it there; no second retrieval. This example never creates or revokes keys, so the credential stays safe.
+The key is shown once when created by the account control plane. Store it then; it cannot be retrieved a second time. This example does not create or revoke keys, so the process never risks the credential it is using.
 
 ## Files and boundary
 
-`src/payment-replay-service.ts` holds validation, decision, envelope-aware client, delivery lookup, controlled redrive. The test covers the high-risk branch. It stops at the service edge: persistence, payment mutation, inbound webhook handler are the adopting app's problem.
+`src/payment-replay-service.ts` contains the validation, decision, envelope-aware client, delivery lookup, and controlled redrive. The focused test exercises the high-risk business branch. It intentionally stops at the service boundary: persistence, payment mutation, and the receiving webhook handler belong to the application that adopts it.
 
 MIT licensed.
 
 ## Setting up for real use: Fintech Webhook Replay
 
-The code above is copy-paste simple. Before you ship, a few **required** steps. The details below apply to Fintech Webhook Replay.
+The snippet above stays copy-paste simple. Before you ship, a few **required** steps: The details below apply to Fintech Webhook Replay.
 
 **Account & key**
 
